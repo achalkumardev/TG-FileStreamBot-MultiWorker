@@ -5,6 +5,6 @@
   "compatibility_date": "2024-09-23",
   "workers_dev": true,
   "vars": {
-    "ORIGIN_URL": "https://YOUR_VPS_DOMAIN_OR_IP"
+    "ORIGIN_URL": "https://either-adding-hosts-pleased.trycloudflare.com"
   }
 }

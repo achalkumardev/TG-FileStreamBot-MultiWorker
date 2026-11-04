@@ -19,7 +19,7 @@ import (
 
 var runCmd = &cobra.Command{
 	Use:                "run",
-	Short:              "Run the bot with the given configuration.",
+	Short:              "Run the high-speed file streaming engine.",
 	DisableSuggestions: false,
 	Run:                runApp,
 }
@@ -34,7 +34,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	utils.InitLogger(config.ValueOf.Dev)
 	log := utils.Logger
 	mainLogger := log.Named("Main")
-	mainLogger.Info("Starting server")
+	mainLogger.Info("Starting high-speed stream engine")
 	router := getRouter(log)
 
 	mainBot, err := bot.StartClient(log)
@@ -48,8 +48,8 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 	workers.AddDefaultClient(mainBot, mainBot.Self)
 	bot.StartUserBot(log)
-	mainLogger.Info("Server started", zap.Int("port", config.ValueOf.Port))
-	mainLogger.Info("File Stream Bot", zap.String("version", versionString))
+	mainLogger.Info("Streaming engine started", zap.Int("port", config.ValueOf.Port))
+	mainLogger.Info("File Stream Bot Engine", zap.String("version", versionString))
 	mainLogger.Sugar().Infof("Server is running at %s", config.ValueOf.Host)
 	err = router.Run(fmt.Sprintf(":%d", config.ValueOf.Port))
 	if err != nil {
@@ -67,10 +67,27 @@ func getRouter(log *zap.Logger) *gin.Engine {
 	router.Use(gin.ErrorLogger())
 	router.GET("/", func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, types.RootResponse{
-			Message: "Server is running.",
+			Message: "Turbo Stream Engine is running.",
 			Ok:      true,
 			Uptime:  utils.TimeFormat(uint64(time.Since(startTime).Seconds())),
 			Version: versionString,
+		})
+	})
+	router.GET("/health", func(ctx *gin.Context) {
+		ctx.JSON(http.StatusOK, gin.H{
+			"status":  "healthy",
+			"workers": len(bot.Workers.Bots),
+			"uptime":  utils.TimeFormat(uint64(time.Since(startTime).Seconds())),
+		})
+	})
+	router.GET("/api/stats", func(ctx *gin.Context) {
+		ctx.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"workers":     len(bot.Workers.Bots),
+			"concurrency": config.ValueOf.StreamConcurrency,
+			"buffer_mb":   config.ValueOf.StreamBufferCount,
+			"uptime":      utils.TimeFormat(uint64(time.Since(startTime).Seconds())),
+			"version":     versionString,
 		})
 	})
 	routes.Load(log, router)

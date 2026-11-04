@@ -64,7 +64,7 @@ func getStreamRoute(ctx *gin.Context) {
 		file.MimeType,
 		file.ID,
 	)
-	if !utils.CheckHash(authHash, expectedHash) {
+	if !utils.CheckHashWithFallback(authHash, expectedHash, file.FileName, file.FileSize) {
 		http.Error(w, "invalid hash", http.StatusBadRequest)
 		return
 	}

@@ -34,10 +34,13 @@ logs/
 cloudflared.log
 
 # Compiled binaries
-fsb
+/fsb
 fsb-new
 fsb-updated
 
 # Sessions and internal data
 sessions/
 caddy_data/
+.wrangler/
+.gocache/
+.gomodcache/

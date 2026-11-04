@@ -2,8 +2,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     
-    // Origin target is VPS Caddy endpoint
-    const origin = env.ORIGIN_URL || "https://8-231-102-98.sslip.io";
+    // Origin target is VPS Cloudflare Tunnel endpoint
+    const origin = env.ORIGIN_URL || "https://stroke-totally-court-promotion.trycloudflare.com";
     const targetUrl = new URL(url.pathname + url.search, origin);
     
     const headers = new Headers(request.headers);
@@ -13,7 +13,7 @@ export default {
       method: request.method,
       headers: headers,
       body: request.method !== "GET" && request.method !== "HEAD" ? request.body : undefined,
-      redirect: "follow",
+      redirect: "manual",
     });
 
     try {
