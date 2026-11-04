@@ -3,7 +3,6 @@ package types
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"reflect"
 	"strconv"
 
 	"github.com/gotd/td/tg"
@@ -24,21 +23,13 @@ type HashableFileStruct struct {
 	FileID   int64
 }
 
+// Pack serializes the file struct into MD5 hex string.
+// Direct byte writes avoid Go reflection overhead and heap allocations.
 func (f *HashableFileStruct) Pack() string {
 	hasher := md5.New()
-	val := reflect.ValueOf(*f)
-	for i := 0; i < val.NumField(); i++ {
-		field := val.Field(i)
-
-		var fieldValue []byte
-		switch field.Kind() {
-		case reflect.String:
-			fieldValue = []byte(field.String())
-		case reflect.Int64:
-			fieldValue = []byte(strconv.FormatInt(field.Int(), 10))
-		}
-
-		hasher.Write(fieldValue)
-	}
+	hasher.Write([]byte(f.FileName))
+	hasher.Write([]byte(strconv.FormatInt(f.FileSize, 10)))
+	hasher.Write([]byte(f.MimeType))
+	hasher.Write([]byte(strconv.FormatInt(f.FileID, 10)))
 	return hex.EncodeToString(hasher.Sum(nil))
 }
