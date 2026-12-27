@@ -1,4 +1,10 @@
 {
   "name": "TG-FileStreamBot-MultiWorker",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "overrideCommand": false,
+  "remoteUser": "codespace",
   "postStartCommand": "bash .devcontainer/start.sh"
 }
