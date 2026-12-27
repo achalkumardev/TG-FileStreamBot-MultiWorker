@@ -1,0 +1,4 @@
+{
+  "name": "TG-FileStreamBot-MultiWorker",
+  "postStartCommand": "bash .devcontainer/start.sh"
+}

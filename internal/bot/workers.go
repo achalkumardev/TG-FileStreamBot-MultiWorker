@@ -49,39 +49,43 @@ var DefaultClient *gotgproto.Client
 
 func (w *BotWorkers) AddDefaultClient(client *gotgproto.Client, self *tg.User) {
 	DefaultClient = client
+	botID := w.incStarting()
+	w.mut.Lock()
 	if w.Bots == nil {
 		w.Bots = make([]*Worker, 0)
 	}
-	w.incStarting()
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
-		ID:     w.starting,
+		ID:     botID,
 		Self:   self,
 		log:    w.log,
 	})
+	w.mut.Unlock()
 	w.log.Sugar().Info("Default bot loaded")
 }
 
-func (w *BotWorkers) incStarting() {
+func (w *BotWorkers) incStarting() int {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 	w.starting++
+	return w.starting
 }
 
 func (w *BotWorkers) Add(token string) (err error) {
-	w.incStarting()
-	var botID int = w.starting
+	botID := w.incStarting()
 	client, err := startWorker(w.log, token, botID)
 	if err != nil {
 		return err
 	}
 	w.log.Sugar().Infof("Bot @%s loaded with ID %d", client.Self.Username, botID)
+	w.mut.Lock()
 	w.Bots = append(w.Bots, &Worker{
 		Client: client,
 		ID:     botID,
 		Self:   client.Self,
 		log:    w.log,
 	})
+	w.mut.Unlock()
 	return nil
 }
 

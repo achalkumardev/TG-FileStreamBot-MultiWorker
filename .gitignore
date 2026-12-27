@@ -35,6 +35,7 @@ cloudflared.log
 
 # Compiled binaries
 /fsb
+/cloudflared
 fsb-new
 fsb-updated
 
