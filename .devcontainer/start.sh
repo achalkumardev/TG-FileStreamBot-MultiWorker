@@ -45,6 +45,10 @@ KV_NAMESPACE="${CLOUDFLARE_KV_NAMESPACE:-$(get_env_val CLOUDFLARE_KV_NAMESPACE)}
 KV_NAMESPACE="${KV_NAMESPACE:-3792d7403876417f95c620111e6d6ce6}"
 STREAM_WORKER="${CLOUDFLARE_STREAM_WORKER:-$(get_env_val CLOUDFLARE_STREAM_WORKER)}"
 STREAM_WORKER="${STREAM_WORKER:-stream}"
+PUBLIC_HEALTH_URL="${CLOUDFLARE_STREAM_HEALTH_URL:-https://${STREAM_WORKER}.stream-bot.workers.dev/health}"
+CF_FRESH_START=0
+TUNNEL_URL=""
+CF_SYNCED=0
 
 # 1. Ensure cloudflared is installed (outside repo)
 ensure_cloudflared() {
@@ -95,8 +99,8 @@ wait_for_local_health() {
   return 1
 }
 
-# 3. Start ./fsb run idempotently
-start_fsb() {
+# 3. Launch ./fsb run idempotently (non-blocking so cloudflared can start in parallel)
+launch_fsb() {
   if is_pid_running "$FSB_PID_FILE" "(^|[[:space:]/])fsb[[:space:]]+run"; then
     echo "[start.sh] fsb already running (PID $(cat "$FSB_PID_FILE"))."
   elif curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
@@ -108,7 +112,9 @@ start_fsb() {
     echo "$pid" > "$FSB_PID_FILE"
     echo "[start.sh] Started fsb (PID $pid)."
   fi
+}
 
+ensure_local_health() {
   if ! wait_for_local_health; then
     echo "[start.sh] ERROR: fsb did not become healthy on http://127.0.0.1:${PORT}/health" >&2
     tail -n 30 "$FSB_OUT_LOG" >&2 || true
@@ -117,15 +123,36 @@ start_fsb() {
   echo "[start.sh] Local engine healthy: $(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/health")"
 }
 
-# 4. Start cloudflared Quick Tunnel idempotently
-start_cloudflared() {
+# 4. Start/stop cloudflared Quick Tunnel idempotently
+stop_cloudflared() {
+  if is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
+    local pid
+    pid="$(cat "$CF_PID_FILE" 2>/dev/null || true)"
+    echo "[start.sh] Stopping cloudflared (PID $pid)..."
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 10); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$CF_PID_FILE" "$CF_LOG"
+}
+
+launch_cloudflared() {
   local cf_bin
   cf_bin="$(command -v cloudflared)"
   if is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
+    CF_FRESH_START=0
     echo "[start.sh] cloudflared already running (PID $(cat "$CF_PID_FILE"))."
     return 0
   fi
 
+  CF_FRESH_START=1
   rm -f "$CF_LOG"
   echo "[start.sh] Starting cloudflared Quick Tunnel -> http://127.0.0.1:${PORT}..."
   setsid "$cf_bin" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" --logfile "$CF_LOG" </dev/null >/dev/null 2>&1 9>&- &
@@ -134,28 +161,63 @@ start_cloudflared() {
   echo "[start.sh] Started cloudflared (PID $pid)."
 }
 
-wait_for_tunnel_url() {
+wait_for_tunnel_ready() {
+  TUNNEL_URL=""
   local url=""
-  for _ in $(seq 1 40); do
+  local registered=0
+  for _ in $(seq 1 45); do
+    if ! is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
+      echo "[start.sh] ERROR: cloudflared exited early before registering a tunnel connection." >&2
+      if [ -f "$CF_LOG" ]; then
+        tail -n 30 "$CF_LOG" >&2 || true
+      fi
+      return 1
+    fi
     if [ -f "$CF_LOG" ]; then
       url="$(grep -oE 'https://[-a-z0-9]+\.trycloudflare\.com' "$CF_LOG" | tail -n 1 || true)"
-      if [ -n "$url" ]; then
-        printf '%s' "$url"
+      if grep -q "Registered tunnel connection" "$CF_LOG" 2>/dev/null; then
+        registered=1
+      fi
+      if [ -n "$url" ] && [ "$registered" -eq 1 ]; then
+        TUNNEL_URL="$url"
         return 0
       fi
     fi
     sleep 1
   done
+  echo "[start.sh] ERROR: Timed out waiting for trycloudflare.com URL and 'Registered tunnel connection' in $CF_LOG" >&2
+  if [ -f "$CF_LOG" ]; then
+    tail -n 30 "$CF_LOG" >&2 || true
+  fi
   return 1
 }
 
 wait_for_tunnel_reachable() {
   local url="$1"
-  for _ in $(seq 1 30); do
+  local deadline=$((SECONDS + 30))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ! is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
+      echo "[start.sh] ERROR: cloudflared exited while probing ${url}/health" >&2
+      return 1
+    fi
     if curl -fsS --max-time 5 "${url}/health" >/dev/null 2>&1; then
       return 0
     fi
-    sleep 1
+    sleep 2
+  done
+  return 1
+}
+
+wait_for_public_health() {
+  local deadline=$((SECONDS + 24))
+  local body=""
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    body="$(curl -fsS --max-time 6 -H "X-FSB-Probe: 1" "$PUBLIC_HEALTH_URL" 2>/dev/null || true)"
+    if printf '%s' "$body" | grep -q '"healthy"'; then
+      echo "[start.sh] Public health verified: ${body}"
+      return 0
+    fi
+    sleep 2
   done
   return 1
 }
@@ -163,6 +225,7 @@ wait_for_tunnel_reachable() {
 # 5. Sync KV tunnel:url and stream worker ORIGIN_URL binding (NO worker JS overwrite)
 sync_cloudflare() {
   local url="$1"
+  CF_SYNCED=0
   if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
     echo "[start.sh] WARN: CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not set; skipping Cloudflare sync." >&2
     return 0
@@ -212,26 +275,62 @@ sync_cloudflare() {
   fi
 
   printf '%s\n' "$url" > "$LAST_URL_FILE"
+  CF_SYNCED=1
 }
 
 ensure_cloudflared
 ensure_fsb_binary
-start_fsb
-start_cloudflared
 
-TUNNEL_URL="$(wait_for_tunnel_url || true)"
-if [ -z "$TUNNEL_URL" ]; then
-  echo "[start.sh] ERROR: Could not find trycloudflare.com URL in $CF_LOG" >&2
-  tail -n 30 "$CF_LOG" >&2 || true
+# Launch fsb and cloudflared in parallel before blocking on local health
+launch_fsb
+launch_cloudflared
+ensure_local_health
+
+MAX_TUNNEL_ATTEMPTS=2
+tunnel_verified=0
+
+for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
+  if [ "$attempt" -gt 1 ]; then
+    echo "[start.sh] WARN: Restarting cloudflared for a fresh Quick Tunnel (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})..." >&2
+    stop_cloudflared
+    launch_cloudflared
+  fi
+
+  if ! wait_for_tunnel_ready; then
+    continue
+  fi
+  echo "[start.sh] Tunnel registered: ${TUNNEL_URL}"
+
+  if [ "$CF_FRESH_START" -eq 1 ]; then
+    echo "[start.sh] Fresh tunnel start; waiting 4s before DNS probe to avoid negative DNS caching..."
+    sleep 4
+  fi
+
+  if ! wait_for_tunnel_reachable "$TUNNEL_URL"; then
+    echo "[start.sh] WARN: Tunnel URL not reachable: ${TUNNEL_URL}/health (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})." >&2
+    continue
+  fi
+  echo "[start.sh] Tunnel URL reachable: ${TUNNEL_URL}/health"
+
+  sync_cloudflare "$TUNNEL_URL"
+
+  if [ "$CF_SYNCED" -ne 1 ]; then
+    echo "[start.sh] Cloudflare sync skipped; skipping public health verification."
+    tunnel_verified=1
+    break
+  fi
+
+  if wait_for_public_health; then
+    tunnel_verified=1
+    break
+  fi
+
+  echo "[start.sh] WARN: Public health check failed for ${PUBLIC_HEALTH_URL} (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})." >&2
+done
+
+if [ "$tunnel_verified" -ne 1 ]; then
+  echo "[start.sh] ERROR: Failed to establish and verify a healthy tunnel after ${MAX_TUNNEL_ATTEMPTS} attempts." >&2
   exit 1
 fi
-echo "[start.sh] Tunnel URL: ${TUNNEL_URL}"
 
-if wait_for_tunnel_reachable "$TUNNEL_URL"; then
-  echo "[start.sh] Tunnel URL reachable: ${TUNNEL_URL}/health"
-else
-  echo "[start.sh] WARN: Tunnel URL not reachable yet; syncing anyway so edge retries once DNS propagates." >&2
-fi
-
-sync_cloudflare "$TUNNEL_URL"
 echo "[start.sh] Done."
