@@ -194,30 +194,34 @@ wait_for_tunnel_ready() {
 
 wait_for_tunnel_reachable() {
   local url="$1"
-  local deadline=$((SECONDS + 30))
+  local deadline=$((SECONDS + 120))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if ! is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
       echo "[start.sh] ERROR: cloudflared exited while probing ${url}/health" >&2
       return 1
     fi
-    if curl -fsS --max-time 5 "${url}/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 6 "${url}/health" >/dev/null 2>&1; then
       return 0
     fi
-    sleep 2
+    sleep 4
   done
   return 1
 }
 
 wait_for_public_health() {
-  local deadline=$((SECONDS + 24))
+  local deadline=$((SECONDS + 120))
   local body=""
   while [ "$SECONDS" -lt "$deadline" ]; do
+    if ! is_pid_running "$CF_PID_FILE" "cloudflared.*tunnel.*127\.0\.0\.1:${PORT}"; then
+      echo "[start.sh] ERROR: cloudflared exited while verifying ${PUBLIC_HEALTH_URL}" >&2
+      return 1
+    fi
     body="$(curl -fsS --max-time 6 -H "X-FSB-Probe: 1" "$PUBLIC_HEALTH_URL" 2>/dev/null || true)"
     if printf '%s' "$body" | grep -q '"healthy"'; then
       echo "[start.sh] Public health verified: ${body}"
       return 0
     fi
-    sleep 2
+    sleep 4
   done
   return 1
 }
@@ -286,7 +290,7 @@ launch_fsb
 launch_cloudflared
 ensure_local_health
 
-MAX_TUNNEL_ATTEMPTS=2
+MAX_TUNNEL_ATTEMPTS=3
 tunnel_verified=0
 
 for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
@@ -301,31 +305,29 @@ for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
   fi
   echo "[start.sh] Tunnel registered: ${TUNNEL_URL}"
 
+  # Sync immediately once registered so edge never stays stuck on a previous dead tunnel URL
+  sync_cloudflare "$TUNNEL_URL"
+
   if [ "$CF_FRESH_START" -eq 1 ]; then
-    echo "[start.sh] Fresh tunnel start; waiting 4s before DNS probe to avoid negative DNS caching..."
+    echo "[start.sh] Fresh tunnel start; waiting 4s before health probe to avoid negative DNS caching..."
     sleep 4
   fi
 
-  if ! wait_for_tunnel_reachable "$TUNNEL_URL"; then
+  if [ "$CF_SYNCED" -eq 1 ]; then
+    if wait_for_public_health; then
+      tunnel_verified=1
+      break
+    fi
+    echo "[start.sh] WARN: Public health check failed for ${PUBLIC_HEALTH_URL} (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})." >&2
+  else
+    echo "[start.sh] Cloudflare sync skipped; verifying tunnel URL directly..."
+    if wait_for_tunnel_reachable "$TUNNEL_URL"; then
+      echo "[start.sh] Tunnel URL reachable: ${TUNNEL_URL}/health"
+      tunnel_verified=1
+      break
+    fi
     echo "[start.sh] WARN: Tunnel URL not reachable: ${TUNNEL_URL}/health (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})." >&2
-    continue
   fi
-  echo "[start.sh] Tunnel URL reachable: ${TUNNEL_URL}/health"
-
-  sync_cloudflare "$TUNNEL_URL"
-
-  if [ "$CF_SYNCED" -ne 1 ]; then
-    echo "[start.sh] Cloudflare sync skipped; skipping public health verification."
-    tunnel_verified=1
-    break
-  fi
-
-  if wait_for_public_health; then
-    tunnel_verified=1
-    break
-  fi
-
-  echo "[start.sh] WARN: Public health check failed for ${PUBLIC_HEALTH_URL} (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})." >&2
 done
 
 if [ "$tunnel_verified" -ne 1 ]; then
