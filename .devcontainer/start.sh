@@ -46,6 +46,7 @@ KV_NAMESPACE="${KV_NAMESPACE:-3792d7403876417f95c620111e6d6ce6}"
 STREAM_WORKER="${CLOUDFLARE_STREAM_WORKER:-$(get_env_val CLOUDFLARE_STREAM_WORKER)}"
 STREAM_WORKER="${STREAM_WORKER:-stream}"
 PUBLIC_HEALTH_URL="${CLOUDFLARE_STREAM_HEALTH_URL:-https://${STREAM_WORKER}.stream-bot.workers.dev/health}"
+NOTIFY_URL="${CLOUDFLARE_NOTIFY_URL:-https://tg-stream-edge.stream-bot.workers.dev/api/engine-online}"
 CF_FRESH_START=0
 TUNNEL_URL=""
 CF_SYNCED=0
@@ -226,6 +227,18 @@ wait_for_public_health() {
   return 1
 }
 
+notify_edge_online() {
+  local bot_token
+  bot_token="$(get_env_val BOT_TOKEN)"
+  if [ -z "$bot_token" ] || ! command -v sha256sum >/dev/null 2>&1; then
+    return 0
+  fi
+  local sig
+  sig="$(printf 'fsb-online:%s' "$bot_token" | sha256sum | awk '{print $1}')"
+  curl -fsS --max-time 8 -X POST -H "X-FSB-Notify-Sig: ${sig}" "$NOTIFY_URL" >/dev/null 2>&1 || true
+  echo "[start.sh] Sent engine-online notification signal."
+}
+
 # 5. Sync KV tunnel:url and stream worker ORIGIN_URL binding (NO worker JS overwrite)
 sync_cloudflare() {
   local url="$1"
@@ -315,6 +328,7 @@ for attempt in $(seq 1 "$MAX_TUNNEL_ATTEMPTS"); do
 
   if [ "$CF_SYNCED" -eq 1 ]; then
     if wait_for_public_health; then
+      notify_edge_online
       tunnel_verified=1
       break
     fi
